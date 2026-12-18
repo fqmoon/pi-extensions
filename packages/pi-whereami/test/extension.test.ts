@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { registerHooks } from "node:module";
 import { after, test } from "node:test";
-import { CHECK_TYPE, CHECK_RESPONSE_TYPE, REQUEST_TYPE, restoreState, restoreHudProgress, CHECKPOINT_TYPE, TOOL_NAME } from "../state.ts";
+import { CHECK_TYPE, PROMPT_TYPE, PROMPT_CANCELLED_TYPE, REQUEST_TYPE, restoreState, restoreHudProgress, CHECKPOINT_TYPE, TOOL_NAME } from "../state.ts";
 
 // The monorepo has an older local PI installation. Resolve pi-ai from the
 // host PI dependency tree for this test; extension imports remain normal.
@@ -77,6 +77,12 @@ function harness(sessionManager = SessionManager.inMemory("/tmp"), agentDir = de
     if (name === "agent_end") running = false;
     let result;
     for (const handler of handlers.get(name) ?? []) result = await handler(event, ctx);
+    if (name === "agent_before_settle") {
+      for (const entry of result?.entries ?? []) {
+        if (entry.type === "custom") sessionManager.appendCustomEntry(entry.customType, entry.data);
+        if (entry.type === "custom_message") sessionManager.appendCustomMessageEntry(entry.customType, entry.content, entry.display);
+      }
+    }
     return result;
   };
   const boundary = async (toolResults: any[], outcome = "completed", blocks?: any[]) => {
@@ -117,11 +123,10 @@ function harness(sessionManager = SessionManager.inMemory("/tmp"), agentDir = de
     }
     return result;
   };
-  return { ctx, emit, boundary, execute, actions, decisions, widgets, setWidgetError(error: boolean) { widgetError = error; }, setToolAvailable(available: boolean) { toolAvailable = available; }, setPendingMessages(pending: boolean) { pendingMessages = pending; }, get tool() { return tool; } };
+  return { ctx, emit, boundary, execute, actions, decisions, widgets, eventNames: () => [...handlers.keys()], setWidgetError(error: boolean) { widgetError = error; }, setToolAvailable(available: boolean) { toolAvailable = available; }, setPendingMessages(pending: boolean) { pendingMessages = pending; }, get tool() { return tool; } };
 }
 
 async function collectCheckpoint(h: ReturnType<typeof harness>, scope = "renderer") {
-  await h.emit("context", { messages: [] });
   const recorded = await h.tool.execute("hud-sample", { level: "module", scope, state: "dirty propagation is likely", next: "inspect invalidation" });
   assert.deepEqual(Object.keys(recorded.details), ["checkpoint"]);
   assert.match(recorded.details.checkpoint, /^\[whereami checkpoint\]/);
@@ -144,7 +149,6 @@ test("the original 179-character checkpoint updates the HUD and survives session
     await h.emit("session_start");
     await h.emit("agent_start");
     assert.equal((await h.decisions(12))?.continue, true);
-    await h.emit("context", { messages: [] });
     assert.equal(longCheckpoint.state.length, 179);
     const recorded = await h.tool.execute("long", longCheckpoint);
     assert.equal(recorded.content[0].text, "Checkpoint recorded; continue the task.");
@@ -200,7 +204,8 @@ test("checkpoint records outside a re-orientation window without advancing decis
   });
   assert.equal(recorded.content[0].text, "Checkpoint recorded; continue the task.");
   const after = await h.boundary([{ toolName: TOOL_NAME, toolCallId: "spontaneous", isError: false, details: recorded.details }]);
-  assert.deepEqual(after.entries.map((entry: any) => entry.type), ["context_edit", "context_edit", "custom_message"]);
+  assert.deepEqual(after.entries.map((entry: any) => entry.type), ["custom_message"]);
+  assert.equal(h.ctx.sessionManager.getBranch().some((entry: any) => entry.type === "context_edit"), false);
   assert.deepEqual(restoreState(h.ctx.sessionManager.getBranch()), { stage: 0, decisionsSinceCheck: 5 });
   assert.deepEqual(restoreHudProgress(h.ctx.sessionManager.getBranch()), { decisions: 5, checkpoints: 1 });
   assert.match(h.widgets.get("pi-whereami")!.content[0], /Decisions: 5\/12 · Checkpoint at decision 5/);
@@ -213,9 +218,8 @@ test("a checkpoint remains valid after the requested collection turn was missed"
   await h.emit("session_start");
   await h.emit("agent_start");
   await h.decisions(12);
-  await h.emit("context", { messages: [] });
   const missed = await h.boundary(h.actions(1));
-  assert.equal(missed.continue, undefined);
+  assert.equal(missed?.continue, undefined);
   assert.deepEqual(restoreState(h.ctx.sessionManager.getBranch()), { stage: 1, decisionsSinceCheck: 1 });
 
   const recorded = await h.tool.execute("late", {
@@ -444,8 +448,11 @@ async function triggerNextCheck(h: ReturnType<typeof harness>) {
 async function injectedPrompt(h: ReturnType<typeof harness>): Promise<string> {
   await h.emit("session_start");
   await triggerNextCheck(h);
-  const request = await h.emit("context", { messages: [] });
-  return request.messages.at(-1).content;
+  const prompt = h.ctx.sessionManager.getBranch().findLast((entry: any) =>
+    entry.type === "custom_message" && entry.customType === PROMPT_TYPE);
+  assert.ok(prompt, "the request prompt must be persisted at the tail");
+  assert.equal(prompt.display, false);
+  return prompt.content;
 }
 
 test("missing config uses 20 → 15 → 10 defaults", async () => {
@@ -540,8 +547,7 @@ test("user strategy replaces the default, retains the protocol, and is loaded on
     assert.doesNotMatch(prompt, /Re-orient before continuing/);
     assert.match(prompt, /call whereami_checkpoint exactly once/);
     assert.match(prompt, /Level .* Scope, State, Next/);
-    assert.equal(JSON.stringify(h.ctx.sessionManager.getBranch()).includes("CUSTOM REORIENT"), false);
-    assert.equal((await h.emit("context", { messages: [] }))?.messages, undefined);
+    assert.equal(JSON.stringify(h.ctx.sessionManager.getBranch()).includes("CUSTOM REORIENT"), true);
     const replaced = await injectedPrompt(harness(undefined, dir));
     assert.match(replaced, /Do whatever you want/);
     assert.match(replaced, /call whereami_checkpoint exactly once/);
@@ -567,6 +573,8 @@ test("blank or unreadable reorient.md falls back without failing the agent", asy
 
 test("decision turns request one check; main model tool writes exactly one custom checkpoint and keeps working", async () => {
   const h = harness();
+  assert.equal(h.eventNames().includes("context"), false);
+  assert.equal(h.eventNames().includes("context_with_system"), false);
   assert.equal(h.tool.name, "whereami_checkpoint");
   assert.equal(h.tool.label, "Checkpoint");
   assert.match(h.tool.description, /checkpoint/i);
@@ -577,21 +585,23 @@ test("decision turns request one check; main model tool writes exactly one custo
   assert.equal(triggered.continue, true);
   assert.equal(triggered.entries[0].customType, CHECK_TYPE);
   assert.deepEqual(triggered.entries[0].data, { stage: 1, unit: "decision" });
-  assert.equal(h.ctx.sessionManager.getBranch().some((entry: any) => entry.customType === REQUEST_TYPE), false);
-  const context = [{ role: "user", content: "real task", timestamp: 1 }];
-  const requested = await h.emit("context", { messages: context });
-  assert.match(requested.messages.at(-1).content, /Re-orient before continuing/);
-  assert.match(requested.messages.at(-1).content, /whereami_checkpoint/);
-  assert.deepEqual((await h.emit("context", { messages: context }))?.messages, undefined);
+  assert.equal(triggered.entries[1].type, "custom_message");
+  assert.equal(triggered.entries[1].customType, PROMPT_TYPE);
+  assert.equal(triggered.entries[1].display, false);
+  assert.match(triggered.entries[1].content, /Re-orient before continuing/);
+  assert.match(triggered.entries[1].content, /whereami_checkpoint/);
+  const branchAfterTrigger = h.ctx.sessionManager.getBranch();
+  assert.equal(branchAfterTrigger.some((entry: any) => entry.customType === REQUEST_TYPE), false);
+  assert.equal(branchAfterTrigger.filter((entry: any) => entry.customType === PROMPT_TYPE).length, 1);
   const response = await h.tool.execute("check-1", { level: "module", scope: "renderer", state: "dirty propagation is likely", next: "inspect invalidation" });
   const after = await h.boundary([{ role: "toolResult", toolCallId: "check-1", toolName: TOOL_NAME, isError: false, details: response.details }]);
-  assert.deepEqual(after.entries.map((entry: any) => entry.type), ["custom", "context_edit", "context_edit", "custom_message"]);
-  assert.equal(after.entries[3].customType, CHECKPOINT_TYPE);
-  assert.equal(after.entries[3].display, true);
+  assert.deepEqual(after.entries.map((entry: any) => entry.type), ["custom_message"]);
+  assert.equal(after.entries[0].customType, CHECKPOINT_TYPE);
+  assert.equal(after.entries[0].display, true);
   assert.equal(after.continue, undefined); // Normal tool-follow-up, not a forced steering turn.
   const branch = h.ctx.sessionManager.getBranch();
   assert.equal(branch.filter((entry: any) => entry.customType === CHECKPOINT_TYPE).length, 1);
-  assert.equal(branch.filter((entry: any) => entry.type === "context_edit").length, 2);
+  assert.equal(branch.filter((entry: any) => entry.type === "context_edit").length, 0);
   assert.equal(branch.some((entry: any) => entry.type === "message" && entry.message.role === "assistant" &&
     entry.message.content.some((part: any) => part.name === TOOL_NAME)), true);
   assert.equal(branch.some((entry: any) => entry.type === "message" && entry.message.role === "toolResult" &&
@@ -599,11 +609,11 @@ test("decision turns request one check; main model tool writes exactly one custo
   const projected = h.ctx.sessionManager.buildSessionContext().messages;
   assert.equal(projected.at(-1)?.role, "custom");
   assert.match(JSON.stringify(projected.at(-1)), /\[whereami checkpoint\]/);
-  assert.equal(projected.some((message: any) => message.role === "toolResult" && message.toolName === TOOL_NAME), false);
-  assert.equal(projected.some((message: any) => message.role === "assistant" && message.content?.some((part: any) => part.name === TOOL_NAME)), false);
-  assert.equal(JSON.stringify(branch).includes("Re-orient before continuing"), false);
-  assert.equal(JSON.stringify(projected).includes("Re-orient before continuing"), false);
-  assert.equal((await h.emit("context", { messages: projected }))?.messages, undefined);
+  // History is only appended to: the checkpoint turn stays in the projection.
+  assert.equal(projected.some((message: any) => message.role === "toolResult" && message.toolName === TOOL_NAME), true);
+  assert.equal(projected.some((message: any) => message.role === "assistant" && message.content?.some((part: any) => part.name === TOOL_NAME)), true);
+  assert.equal(JSON.stringify(branch).includes("Re-orient before continuing"), true);
+  assert.equal(JSON.stringify(projected).includes("Re-orient before continuing"), true);
   assert.equal(await h.decisions(7), undefined);
   assert.equal((await h.decisions(1))?.continue, true); // next interval is 8
 });
@@ -612,13 +622,12 @@ test("mixed checkpoint and task tool calls retain the whole task turn in context
   const h = harness();
   await h.emit("session_start");
   assert.equal((await h.decisions(12))?.continue, true);
-  await h.emit("context", { messages: [] });
   const recorded = await h.tool.execute("sample", { level: "module", scope: "renderer", state: "dirty tracking", next: "inspect" });
   const after = await h.boundary([
     { toolName: TOOL_NAME, toolCallId: "sample", isError: false, details: recorded.details },
     { toolName: "read", toolCallId: "task", isError: false },
   ]);
-  assert.deepEqual(after.entries.map((entry: any) => entry.type), ["custom", "custom_message"]);
+  assert.deepEqual(after.entries.map((entry: any) => entry.type), ["custom_message"]);
   assert.deepEqual(restoreState(h.ctx.sessionManager.getBranch()), { stage: 1, decisionsSinceCheck: 1 });
   const context = h.ctx.sessionManager.buildSessionContext().messages;
   assert.equal(context.some((message: any) => message.role === "assistant" && message.content.some((part: any) => part.name === "read")), true);
@@ -626,7 +635,7 @@ test("mixed checkpoint and task tool calls retain the whole task turn in context
   assert.equal(context.at(-1)?.role, "custom");
 });
 
-test("assistant text or unresolved result IDs prevent unsafe cleanup", async () => {
+test("assistant text alongside a checkpoint keeps the turn intact without history cleanup", async () => {
   const h = harness();
   await h.emit("session_start");
   await h.decisions(12);
@@ -636,13 +645,13 @@ test("assistant text or unresolved result IDs prevent unsafe cleanup", async () 
     { type: "text", text: "Task progress" },
     { type: "toolCall", name: TOOL_NAME, id: "sample", arguments: {} },
   ]);
-  assert.deepEqual(after.entries.map((entry: any) => entry.type), ["custom", "custom_message"]);
+  assert.deepEqual(after.entries.map((entry: any) => entry.type), ["custom_message"]);
   await h.decisions(8);
   const noIds = await h.emit("turn_end", {
     entries: [], outcome: "completed", toolResults: [result], messageEntryId: "missing", toolResultEntryIds: [],
     message: { role: "assistant", content: [{ type: "toolCall", name: TOOL_NAME, id: "sample", arguments: {} }] },
   });
-  assert.deepEqual(noIds.entries.map((entry: any) => entry.type), ["custom", "custom_message"]);
+  assert.deepEqual(noIds.entries.map((entry: any) => entry.type), ["custom_message"]);
 });
 
 test("required fields and invalid or interrupted checks never force a retry", async () => {
@@ -653,12 +662,12 @@ test("required fields and invalid or interrupted checks never force a retry", as
   const malformed = await h.execute("bad", { level: "module", scope: "renderer", state: "x\ny", next: "inspect" });
   assert.equal(malformed.isError, true);
   assert.equal(malformed.details.checkpoint, undefined);
-  assert.equal((await h.boundary([{ toolName: TOOL_NAME, toolCallId: "bad", ...malformed }])).entries[0].customType, CHECK_RESPONSE_TYPE);
+  const badBoundary = await h.boundary([{ toolName: TOOL_NAME, toolCallId: "bad", ...malformed }]);
+  assert.equal(badBoundary, undefined);
   assert.equal(h.ctx.sessionManager.getBranch().some((entry: any) => entry.customType === CHECKPOINT_TYPE), false);
-  assert.equal((await h.emit("context", { messages: [] }))?.messages, undefined);
   assert.equal((await h.decisions(8))?.continue, true);
-  await h.emit("agent_before_settle");
-  assert.equal((await h.emit("context", { messages: [] }))?.messages, undefined);
+  const cancelled = await h.emit("agent_before_settle", { entries: [] });
+  assert.equal(cancelled.entries[0].customType, PROMPT_CANCELLED_TYPE);
   assert.equal(await h.boundary([]), undefined);
 });
 
@@ -670,11 +679,12 @@ test("bad fields and failed checks do not interrupt the task; user resets at dee
     const malformed = await h.execute("bad", { scope: "renderer" });
     assert.equal(malformed.isError, true);
     assert.equal(malformed.details.checkpoint, undefined);
-    assert.equal((await h.boundary([{ role: "toolResult", toolName: TOOL_NAME, ...malformed }])).entries[0].customType, CHECK_RESPONSE_TYPE);
+    assert.equal(await h.boundary([{ role: "toolResult", toolName: TOOL_NAME, ...malformed }]), undefined);
+    assert.equal(h.ctx.sessionManager.getBranch().some((entry: any) => entry.customType === CHECKPOINT_TYPE), false);
   }
   // A failed sampling turn (no tool called) is allowed to finish normally.
   assert.equal((await h.decisions(4))?.continue, true);
-  assert.equal((await h.boundary([])).entries[0].customType, CHECK_RESPONSE_TYPE);
+  assert.equal(await h.boundary([]), undefined);
   h.setPendingMessages(true);
   assert.equal(await h.decisions(12), undefined); // old run, before queued input is delivered
   h.setPendingMessages(false);
@@ -719,23 +729,21 @@ test("status-only responses and ordinary text count; final answers do not force 
   assert.equal(await h.boundary([], "completed", [{ type: "text", text: "Finished the task." }]), undefined);
   assert.deepEqual(restoreState(h.ctx.sessionManager.getBranch()), { stage: 0, decisionsSinceCheck: 12 });
   assert.equal(h.ctx.sessionManager.getBranch().some((entry: any) => entry.customType === CHECK_TYPE), false);
-  assert.equal((await h.emit("context", { messages: [] }))?.messages, undefined);
   // If another extension legitimately continues the task, the next safe tool
   // boundary may consume the due interval; no stage was consumed by the final.
   assert.equal((await h.boundary([{ toolName: "status" }]))?.continue, true);
 });
 
-test("trigger checks exempt requested text on resume without leaking a prompt", async () => {
+test("trigger checks exempt requested text on resume with the persisted prompt", async () => {
   const h = harness();
   await h.emit("session_start");
   await h.decisions(12);
-  await h.emit("context", { messages: [] });
   const after = await h.boundary([], "completed", [{ type: "text", text: "No checkpoint provided." }]);
-  assert.deepEqual(after.entries.map((entry: any) => entry.customType), [CHECK_RESPONSE_TYPE]);
-  assert.equal(after.continue, undefined);
+  assert.equal(after, undefined);
   const branch = h.ctx.sessionManager.getBranch();
+  assert.equal(branch.filter((entry: any) => entry.customType === PROMPT_TYPE).length, 1);
+  assert.equal(branch.filter((entry: any) => entry.customType === CHECKPOINT_TYPE).length, 0);
   assert.deepEqual(restoreState(branch), { stage: 1, decisionsSinceCheck: 0 });
-  assert.equal(JSON.stringify(h.ctx.sessionManager.buildSessionContext().messages).includes(CHECK_RESPONSE_TYPE), false);
   const resumed = harness(h.ctx.sessionManager);
   await resumed.emit("session_start");
   assert.equal(await resumed.decisions(7), undefined);
@@ -747,20 +755,33 @@ test("requested mixed work counts once even when the checkpoint is missing or in
     const h = harness();
     await h.emit("session_start");
     await h.decisions(12);
-    await h.emit("context", { messages: [] });
     const after = await h.boundary([...sample, ...h.actions(20)]);
-    assert.equal(after.continue, undefined);
+    assert.equal(after?.continue, undefined);
     assert.deepEqual(restoreState(h.ctx.sessionManager.getBranch()), { stage: 1, decisionsSinceCheck: 1 });
     assert.equal(await h.decisions(6), undefined);
     assert.equal((await h.decisions(1))?.continue, true);
   }
 });
 
+test("a prompt left dangling by a crash is cancelled on resume so replay matches live counting", async () => {
+  const h = harness();
+  await h.emit("session_start");
+  await h.decisions(12);
+  const branchAtCrash = h.ctx.sessionManager.getBranch();
+  assert.equal(branchAtCrash.at(-1)?.customType, PROMPT_TYPE);
+  const resumed = harness(h.ctx.sessionManager);
+  await resumed.emit("session_start");
+  assert.equal(resumed.ctx.sessionManager.getBranch().some((entry: any) => entry.customType === PROMPT_CANCELLED_TYPE), true);
+  assert.equal(await resumed.boundary([], "completed", [{ type: "text", text: "Continuing the main task." }]), undefined);
+  assert.deepEqual(restoreState(resumed.ctx.sessionManager.getBranch()), { stage: 1, decisionsSinceCheck: 1 });
+});
+
 test("interrupting collection before a response does not exempt the next main-task response", async () => {
   const h = harness();
   await h.emit("session_start");
   await h.decisions(12);
-  await h.emit("agent_before_settle");
+  const settled = await h.emit("agent_before_settle", { entries: [] });
+  assert.equal(settled.entries[0].customType, PROMPT_CANCELLED_TYPE);
   const resumed = harness(h.ctx.sessionManager);
   await resumed.emit("session_start");
   assert.equal(await resumed.boundary([], "completed", [{ type: "text", text: "Continuing the main task." }]), undefined);
@@ -798,7 +819,7 @@ test("an older session's tool loadout activates the plugin; later unavailability
   assert.equal((await h.decisions(1))?.continue, true);
 });
 
-test("resuming a session keeps trigger checks and context edits on their own branch", async () => {
+test("resuming a session keeps trigger checks and prompts on their own branch", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-whereami-cleanup-"));
   try {
     const manager = SessionManager.create(dir, dir);
@@ -806,17 +827,17 @@ test("resuming a session keeps trigger checks and context edits on their own bra
     await h.emit("session_start");
     manager.appendMessage({ role: "user", content: [{ type: "text", text: "task" }], timestamp: Date.now() });
     assert.equal((await h.decisions(12))?.continue, true);
-    await h.emit("context", { messages: [] });
     const anchor = manager.getLeafId();
     const recorded = await h.tool.execute("sample", { level: "module", scope: "renderer", state: "dirty tracking", next: "inspect" });
     await h.boundary([{ toolName: TOOL_NAME, toolCallId: "sample", details: recorded.details }]);
     const path = manager.getSessionFile()!;
     const resumed = SessionManager.open(path);
-    assert.equal(resumed.getBranch().filter((entry: any) => entry.type === "context_edit").length, 2);
+    assert.equal(resumed.getBranch().filter((entry: any) => entry.type === "context_edit").length, 0);
     assert.equal(resumed.getBranch().filter((entry: any) => entry.customType === CHECK_TYPE).length, 1);
+    assert.equal(resumed.getBranch().filter((entry: any) => entry.customType === PROMPT_TYPE).length, 1);
     const messages = resumed.buildSessionContext().messages;
-    assert.equal(messages.some((msg: any) => msg.role === "assistant" && msg.content.some((part: any) => part.name === TOOL_NAME)), false);
-    assert.equal(messages.some((msg: any) => msg.role === "toolResult" && msg.toolName === TOOL_NAME), false);
+    assert.equal(messages.some((msg: any) => msg.role === "assistant" && msg.content.some((part: any) => part.name === TOOL_NAME)), true);
+    assert.equal(messages.some((msg: any) => msg.role === "toolResult" && msg.toolName === TOOL_NAME), true);
     assert.equal(messages.at(-1)?.role, "custom");
     const resumedHarness = harness(resumed);
     await resumedHarness.emit("session_start");

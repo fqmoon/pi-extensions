@@ -10,9 +10,11 @@ import {
   freshState,
   freshHudProgress,
   hasTaskToolCall,
+  hasPendingPrompt,
   isDecision,
   CHECK_TYPE,
-  CHECK_RESPONSE_TYPE,
+  PROMPT_TYPE,
+  PROMPT_CANCELLED_TYPE,
   DEFAULT_INTERVALS,
   restoreState,
   restoreHudProgress,
@@ -71,7 +73,6 @@ export default function (pi: ExtensionAPI) {
   const intervals = loadIntervals();
   let state = freshState();
   let collectingRequestedCheckpoint = false;
-  let injectCheckpointRequest = false;
   let hudCheckpoint: HudCheckpoint | undefined;
   let hudProgress = freshHudProgress();
   let hudVisible = false;
@@ -88,7 +89,6 @@ export default function (pi: ExtensionAPI) {
 
   const clearCollection = () => {
     collectingRequestedCheckpoint = false;
-    injectCheckpointRequest = false;
   };
   const reset = () => {
     state = freshState();
@@ -106,6 +106,11 @@ export default function (pi: ExtensionAPI) {
   const onSessionPath = (ctx: ExtensionContext) => {
     hudVisible = !ctx.isIdle();
     const branch = ctx.sessionManager.getBranch();
+    // A restored session never resumes an armed collection turn. Persist the
+    // cancellation so replay agrees with live counting for the next response.
+    if (hasPendingPrompt(branch)) {
+      ctx.sessionManager.appendCustomEntry(PROMPT_CANCELLED_TYPE, {});
+    }
     restore(branch);
     hudCheckpoint = restoreHudCheckpoint(branch, intervals);
     updateHud(ctx);
@@ -130,14 +135,6 @@ export default function (pi: ExtensionAPI) {
       reset();
       updateHud(ctx);
     }
-  });
-
-  pi.on("context", (event) => {
-    if (!injectCheckpointRequest) return;
-    injectCheckpointRequest = false;
-    return {
-      messages: [...event.messages, { role: "user", content: request, timestamp: Date.now() }],
-    };
   });
 
   pi.registerTool({
@@ -168,9 +165,6 @@ export default function (pi: ExtensionAPI) {
     const checkpointRequested = collectingRequestedCheckpoint;
     const currentTurnIsDecision = isDecision(event.message, checkpointRequested);
     const checkpointDecision = hudProgress.decisions + (currentTurnIsDecision ? 1 : 0);
-    if (checkpointRequested) {
-      entries.push({ type: "custom", customType: CHECK_RESPONSE_TYPE, data: { messageEntryId: event.messageEntryId } });
-    }
 
     const checkpointIndexes: number[] = [];
     for (let i = 0; i < event.toolResults.length; i++) {
@@ -181,23 +175,8 @@ export default function (pi: ExtensionAPI) {
 
     // A checkpoint is a recorder, not an authorization handshake: any valid call
     // is persisted and reflected in the HUD, whether or not re-orientation requested it.
+    // History is only appended to; the checkpoint turn is never rewritten.
     if (checkpointIndexes.length > 0) {
-      const checkpointOnly = checkpointIndexes.length === 1 && event.toolResults.length === 1 &&
-        event.message.role === "assistant" && event.message.content.length === 1 &&
-        event.message.content[0].type === "toolCall" && event.message.content[0].name === TOOL_NAME &&
-        event.message.content[0].id === event.toolResults[checkpointIndexes[0]].toolCallId;
-      const onlyIndex = checkpointIndexes[0];
-      const resultId = checkpointOnly && event.toolResultEntryIds.length === event.toolResults.length
-        ? event.toolResultEntryIds[onlyIndex] : undefined;
-      const assistantEntry = checkpointOnly ? ctx.sessionManager.getEntry(event.messageEntryId) : undefined;
-      const resultEntry = resultId ? ctx.sessionManager.getEntry(resultId) : undefined;
-      if (checkpointOnly && resultId && assistantEntry?.type === "message" && assistantEntry.message.role === "assistant" &&
-        resultEntry?.type === "message" && resultEntry.message.role === "toolResult" &&
-        resultEntry.message.toolCallId === event.toolResults[onlyIndex].toolCallId) {
-        entries.push({ type: "context_edit", targetId: event.messageEntryId, replacement: null });
-        entries.push({ type: "context_edit", targetId: resultId, replacement: null });
-      }
-
       for (const checkpointIndex of checkpointIndexes) {
         const checkpoint = (event.toolResults[checkpointIndex].details as { checkpoint: string }).checkpoint;
         entries.push({ type: "custom_message", customType: CHECKPOINT_TYPE, content: checkpoint, display: true });
@@ -228,15 +207,23 @@ export default function (pi: ExtensionAPI) {
       return entries.length > event.entries.length ? { entries } : undefined;
     }
     entries.push({ type: "custom", customType: CHECK_TYPE, data: { stage: state.stage, unit: "decision" } });
+    // Persist the request at the tail so every later request shares the same
+    // prefix; a transient injection would invalidate the prompt cache.
+    entries.push({ type: "custom_message", customType: PROMPT_TYPE, content: request, display: false });
     collectingRequestedCheckpoint = true;
-    injectCheckpointRequest = true;
     updateHud(ctx);
     return { entries, continue: true };
   });
 
-  pi.on("agent_before_settle", (_event, ctx) => {
-    // An aborted continuation must not leave a re-orientation collection turn armed.
+  pi.on("agent_before_settle", (event, ctx) => {
+    // An aborted continuation must not leave a re-orientation collection turn armed,
+    // nor let a prompt that was never answered exempt later work on replay.
+    const entries = [...(event.entries ?? [])];
+    if (collectingRequestedCheckpoint) {
+      entries.push({ type: "custom", customType: PROMPT_CANCELLED_TYPE, data: {} });
+    }
     clearCollection();
     updateHud(ctx);
+    return entries.length > (event.entries?.length ?? 0) ? { entries } : undefined;
   });
 }

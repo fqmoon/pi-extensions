@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   advance, checkpointValidationError, formatCheckpoint, formatHud, parseCheckpoint, restoreHudCheckpoint, freshHudProgress, restoreHudProgress, freshState, DEFAULT_INTERVALS, intervalAt, hasTaskToolCall, isDecision,
-  CHECK_TYPE, CHECK_RESPONSE_TYPE, REQUEST_TYPE, restoreState, CHECKPOINT_TYPE, TOOL_NAME,
+  CHECK_TYPE, CHECK_RESPONSE_TYPE, REQUEST_TYPE, PROMPT_TYPE, PROMPT_CANCELLED_TYPE, restoreState, hasPendingPrompt, CHECKPOINT_TYPE, TOOL_NAME,
 } from "../state.ts";
 
 const assistant = (id: string, tools: string[] = [], stopReason = "stop") => ({
@@ -140,6 +140,29 @@ test("an interrupted new check does not exempt ordinary work after resume", () =
     { stage: 1, decisionsSinceCheck: 1 });
   assert.deepEqual(restoreState([user, check(1), assistant("text"), response("text")] as any, legacySchedule),
     { stage: 1, decisionsSinceCheck: 0 });
+});
+
+test("persisted prompt exempts only the next response and cancellation clears it", () => {
+  const prompt = { type: "custom_message", customType: PROMPT_TYPE };
+  const cancelled = { type: "custom", customType: PROMPT_CANCELLED_TYPE, data: {} };
+  const task = assistant("task", ["read"]);
+  assert.deepEqual(restoreState([user, check(1), prompt, assistant("sample", [TOOL_NAME])] as any, legacySchedule),
+    { stage: 1, decisionsSinceCheck: 0 });
+  assert.deepEqual(restoreState([user, check(1), prompt, assistant("sample", [TOOL_NAME]), task] as any, legacySchedule),
+    { stage: 1, decisionsSinceCheck: 1 });
+  assert.deepEqual(restoreState([user, check(1), prompt, assistant("final")] as any, legacySchedule),
+    { stage: 1, decisionsSinceCheck: 0 });
+  assert.deepEqual(restoreState([user, check(1), prompt, cancelled, task] as any, legacySchedule),
+    { stage: 1, decisionsSinceCheck: 1 });
+  assert.deepEqual(restoreState([user, check(1), prompt, assistant("mixed", [TOOL_NAME, "read"])] as any, legacySchedule),
+    { stage: 1, decisionsSinceCheck: 1 });
+  for (const stopReason of ["error", "aborted"]) {
+    assert.deepEqual(restoreState([user, check(1), prompt, assistant("failed", ["read"], stopReason), task] as any, legacySchedule),
+      { stage: 1, decisionsSinceCheck: 1 });
+  }
+  assert.equal(hasPendingPrompt([user, check(1), prompt] as any), true);
+  assert.equal(hasPendingPrompt([user, check(1), prompt, cancelled] as any), false);
+  assert.equal(hasPendingPrompt([user, check(1), prompt, assistant("final")] as any), false);
 });
 
 test("legacy checks keep consumed stages and rebuild subsequent decision counts", () => {

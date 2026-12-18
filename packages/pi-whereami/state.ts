@@ -9,7 +9,9 @@ export function intervalAt(intervals: IntervalSchedule, stage: number): number {
 }
 export const REQUEST_TYPE = "pi-whereami-request"; // Legacy sessions only.
 export const CHECK_TYPE = "pi-whereami-check";
-export const CHECK_RESPONSE_TYPE = "pi-whereami-response";
+export const CHECK_RESPONSE_TYPE = "pi-whereami-response"; // Legacy sessions only.
+export const PROMPT_TYPE = "pi-whereami-prompt";
+export const PROMPT_CANCELLED_TYPE = "pi-whereami-prompt-cancelled";
 export const CHECKPOINT_TYPE = "pi-whereami-checkpoint";
 export const TOOL_NAME = "whereami_checkpoint";
 
@@ -73,6 +75,7 @@ function restoreBranch(branch: readonly SessionEntry[], intervals: IntervalSched
     }
   }
   let legacyRequest = false;
+  let pendingPrompt = false;
   for (const entry of branch) {
     if (entry.type === "message" && entry.message.role === "user") {
       state.stage = 0;
@@ -80,6 +83,7 @@ function restoreBranch(branch: readonly SessionEntry[], intervals: IntervalSched
       progress = freshHudProgress();
       checkpoint = undefined;
       legacyRequest = false;
+      pendingPrompt = false;
     } else if (entry.type === "custom" && entry.customType === CHECK_TYPE &&
       typeof (entry.data as { stage?: unknown } | undefined)?.stage === "number" &&
       Number.isInteger((entry.data as { stage: number }).stage) &&
@@ -96,12 +100,19 @@ function restoreBranch(branch: readonly SessionEntry[], intervals: IntervalSched
       state.stage = Math.min(state.stage + 1, intervals.length - 1);
       state.decisionsSinceCheck = 0;
       legacyRequest = true;
+    } else if (entry.type === "custom_message" && entry.customType === PROMPT_TYPE) {
+      // The persisted prompt exempts only the next assistant response from
+      // counting as a decision, whether or not it produced a checkpoint.
+      pendingPrompt = true;
+    } else if (entry.type === "custom" && entry.customType === PROMPT_CANCELLED_TYPE) {
+      pendingPrompt = false;
     } else if (entry.type === "message" && entry.message.role === "assistant") {
-      if (isDecision(entry.message, legacyRequest || requestedResponses.has(entry.id))) {
+      if (isDecision(entry.message, legacyRequest || requestedResponses.has(entry.id) || pendingPrompt)) {
         state.decisionsSinceCheck++;
         progress.decisions++;
       }
       legacyRequest = false;
+      pendingPrompt = false;
     } else if (entry.type === "custom_message" && entry.customType === CHECKPOINT_TYPE) {
       const fields = parseCheckpoint(entry.content);
       if (fields) {
@@ -111,6 +122,18 @@ function restoreBranch(branch: readonly SessionEntry[], intervals: IntervalSched
     }
   }
   return { state, progress, checkpoint };
+}
+
+/** True when the active path ends with a prompt that was never answered. */
+export function hasPendingPrompt(branch: readonly SessionEntry[]): boolean {
+  let pending = false;
+  for (const entry of branch) {
+    if (entry.type === "message" && entry.message.role === "user") pending = false;
+    else if (entry.type === "custom_message" && entry.customType === PROMPT_TYPE) pending = true;
+    else if (entry.type === "custom" && entry.customType === PROMPT_CANCELLED_TYPE) pending = false;
+    else if (entry.type === "message" && entry.message.role === "assistant") pending = false;
+  }
+  return pending;
 }
 
 export function restoreState(branch: readonly SessionEntry[], intervals: IntervalSchedule = DEFAULT_INTERVALS): TriggerState {
