@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 fqmoon (https://github.com/fqmoon)
+
+# Publishes pi-whereami to npm when a `pi-whereami@<version>` tag is pushed.
+#
+# There is no ci.yml in this repository and no branch filter here: this file is
+# the only gate on the publish path. It re-checks the commit is on main, that the
+# tag names the version packages/pi-whereami/package.json claims, and that the
+# packed tarball contains the files the extension needs.
+#
+# Authentication is OIDC (npm trusted publishing), not a stored token: the only
+# setup on npmjs.com is a trusted publisher entry naming this repository, this
+# workflow filename, and the package pi-whereami. The GitHub Release body is the
+# changelog section for the tagged version, so the two never drift. Provenance is generated
+# automatically under that setup. A newly created trusted publisher entry expires
+# if it has no successful publish within two days, so register it right before
+# pushing the first tag.
+#
+# Release procedure (this block is the manual; nothing else documents it):
+#
+#   1. bump packages/pi-whereami/package.json and write its CHANGELOG.md section
+#      in the same commit that carries the change;
+#   2. push that commit to main;
+#   3. on npmjs.com, in the pi-whereami package settings, add a trusted publisher:
+#      GitHub Actions, owner fqmoon, repository pi-extensions, workflow filename
+#      publish.yml, and tick the box that allows `npm publish` — a fresh entry
+#      only allows `npm stage publish`, and leaving it unticked fails with
+#      ENEEDAUTH without saying why;
+#   4. tag main's HEAD (`pi-whereami@<version>`) and push the tag. The first
+#      successful publish has to happen within two days of step 3 or the trusted
+#      publisher entry expires and must be recreated.
+#
+# If the run fails before reaching npm, nothing was published: fix and push a new
+# tag. If it fails after npm accepted the tarball, the version is spent — bump
+# again. Creating the GitHub Release is the last step and is not rolled back: if
+# only that step fails, run `gh release create` by hand rather than republishing.
+# A tag whose commit is not on main fails the first check on purpose; merge, then
+# tag, rather than tagging a branch and retrying later.
+
+name: Publish pi-whereami
+
+on:
+  push:
+    tags:
+      - 'pi-whereami@*'
+
+permissions:
+  contents: write     # creating the GitHub Release for the tag
+  id-token: write     # OIDC for npm trusted publishing and provenance
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The tag must be reachable from main, which needs the full history.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      # The package ships TypeScript sources with no build step, so there is
+      # nothing to install before packing or publishing.
+      - name: Refuse a tag that is not on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - name: Refuse a tag that disagrees with the manifest
+        run: |
+          expected="${GITHUB_REF_NAME#pi-whereami@}"
+          actual="$(node -p "require('./packages/pi-whereami/package.json').version")"
+          if [ "$actual" != "$expected" ]; then
+            echo "tag says $expected, packages/pi-whereami/package.json says $actual" >&2
+            exit 1
+          fi
+
+      - name: Verify the packed contents
+        run: |
+          npm pack --dry-run --workspace=packages/pi-whereami --json > "$RUNNER_TEMP/pack.json"
+          node -e '
+            const manifest = require("./packages/pi-whereami/package.json");
+            const entries = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))[0].files.map((f) => f.path);
+            for (const file of manifest.files) {
+              if (!entries.includes(file)) throw new Error(`missing ${file} in tarball`);
+            }
+            if (entries.some((file) => file.startsWith("test/"))) throw new Error("test files leaked into tarball");
+            console.log(`packed ${entries.length} files: ${entries.join(", ")}`);
+          ' "$RUNNER_TEMP/pack.json"
+
+      # The release body is the changelog section for this version, so the two
+      # never drift. Extracted before publishing: an empty body means the gate
+      # above and this step disagree, and that should stop the run while nothing
+      # has been published yet.
+      - name: Prepare the release notes
+        run: |
+          version="$(node -p "require('./packages/pi-whereami/package.json').version")"
+          awk -v heading="## $version " 'index($0, heading) == 1 { inside = 1; next } inside && /^## / { exit } inside { print }' \
+            packages/pi-whereami/CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md" || { echo "no changelog section for $version" >&2; exit 1; }
+
+      # --workspace matters: publishing from the root would try to publish the
+      # private root package.
+      - name: Publish to npm
+        run: npm publish --workspace=packages/pi-whereami --access public --provenance
+
+      - name: Create the GitHub Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./packages/pi-whereami/package.json').version")"
+          gh release create "pi-whereami@$version" \
+            --title "pi-whereami@$version" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"

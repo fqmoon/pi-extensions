@@ -1,9 +1,9 @@
 {
   "name": "pi-whereami",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Short, periodic agent position checkpoints in Pi session history.",
   "type": "module",
-  "files": ["index.ts", "state.ts", "README.md", "README.zh-CN.md", "LICENSE"],
+  "files": ["index.ts", "state.ts", "README.md", "README.zh-CN.md", "CHANGELOG.md", "LICENSE"],
   "keywords": ["pi", "pi-agent", "pi-extension", "pi-package"],
   "author": "fqmoon",
   "license": "MIT",
